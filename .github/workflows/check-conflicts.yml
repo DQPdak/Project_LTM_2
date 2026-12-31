@@ -1,0 +1,83 @@
+name: Detect Merge Conflicts
+# Phát hiện riêng xung đột khi gợp code trên nhán và báo Discord
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  check-conflicts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Quét PR đang conflict với main & gửi Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          CONFLICT_LABEL: "merge-conflict"
+        run: |
+          # Đảm bảo label tồn tại
+          gh label create "$CONFLICT_LABEL" --color "D93F0B" --description "PR có xung đột với main" 2>/dev/null || true
+
+          PRS=$(gh api "repos/$REPO/pulls?state=open&base=main&per_page=100" --jq '.[].number')
+
+          for PR_NUM in $PRS; do
+            # GitHub tính trạng thái mergeable bất đồng bộ, đợi tối đa ~25s nếu đang unknown/null
+            STATE="null"
+            for i in 1 2 3 4 5; do
+              INFO=$(gh api "repos/$REPO/pulls/$PR_NUM")
+              STATE=$(echo "$INFO" | jq -r '.mergeable_state')
+              if [ "$STATE" != "unknown" ] && [ "$STATE" != "null" ]; then
+                break
+              fi
+              sleep 5
+            done
+
+            TITLE=$(echo "$INFO" | jq -r '.title')
+            AUTHOR=$(echo "$INFO" | jq -r '.user.login')
+            URL=$(echo "$INFO" | jq -r '.html_url')
+            HAS_LABEL=$(echo "$INFO" | jq -r --arg l "$CONFLICT_LABEL" 'any(.labels[]; .name == $l)')
+
+            if [ "$STATE" = "dirty" ]; then
+              if [ "$HAS_LABEL" = "false" ]; then
+                gh pr edit "$PR_NUM" --add-label "$CONFLICT_LABEL"
+
+                if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+                  PAYLOAD=$(jq -n \
+                    --arg title "MERGE CONFLICT - PR #$PR_NUM" \
+                    --arg repo "$REPO" \
+                    --arg pr_title "$TITLE" \
+                    --arg author "$AUTHOR" \
+                    --arg url "$URL" \
+                    '{
+                      embeds: [{
+                        title: $title,
+                        color: 15105570,
+                        description: (
+                          "**Repo:** " + $repo + "\n" +
+                          "**Tiêu đề:** " + $pr_title + "\n" +
+                          "**Tác giả:** " + $author + "\n" +
+                          "**Trạng thái:** Không thể merge vào `main` cho tới khi giải quyết xung đột.\n" +
+                          "**Link:** [Mở Pull Request](" + $url + ")"
+                        )
+                      }]
+                    }')
+                  curl --fail-with-body -sS -X POST \
+                    -H "Content-Type: application/json" \
+                    -d "$PAYLOAD" \
+                    "$DISCORD_WEBHOOK_URL"
+                fi
+              fi
+            elif [ "$HAS_LABEL" = "true" ]; then
+              gh pr edit "$PR_NUM" --remove-label "$CONFLICT_LABEL"
+            fi
+          done
