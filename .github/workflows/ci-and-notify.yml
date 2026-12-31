@@ -1,0 +1,92 @@
+name: CI Check & Discord Notify
+# File này có tác dụng kiểm tra code xem có dấu hiệu xung đột không sau đó báo lỗi về Discord
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  ci-check:
+    name: ci-check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Kiểm tra dấu hiệu merge conflict còn sót
+        run: |
+          if git grep -n -E '^(<<<<<<< |>>>>>>> )'; then
+            echo "::error::Phát hiện dấu hiệu merge conflict chưa xử lý trong code!"
+            exit 1
+          fi
+
+      # --- THAY ĐOẠN NÀY BẰNG LỆNH KIỂM TRA CỦA DỰ ÁN BẠN ---
+      - name: Install, Lint, Test & Build
+        run: |
+          echo "Chưa cấu hình lệnh build/test. Hãy thay bằng lệnh thật của dự án:"
+          echo "VD Node.js: npm ci && npm run lint && npm test && npm run build"
+          echo "VD Python:  pip install -r requirements.txt && ruff check . && pytest"
+      # --------------------------------------------------------
+      - name: Báo lỗi về Discord
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::warning::Chưa cấu hình secret DISCORD_WEBHOOK_URL"
+            exit 0
+          fi
+
+          TITLE="CI THẤT BẠI - Đã chặn merge vào main"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TITLE="CẢNH BÁO ĐỎ - Code lỗi đã xuất hiện trên main"
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg title "$TITLE" \
+            --arg repo "$REPO" \
+            --arg branch "$BRANCH" \
+            --arg actor "$ACTOR" \
+            --arg event "$EVENT_NAME" \
+            --arg sha "${SHA:0:7}" \
+            --arg run_url "$RUN_URL" \
+            --arg pr_url "$PR_URL" \
+            '{
+              embeds: [{
+                title: $title,
+                color: 15158332,
+                description: (
+                  "**Repo:** " + $repo + "\n" +
+                  "**Branch:** `" + $branch + "`\n" +
+                  "**Event:** `" + $event + "` | **Commit:** `" + $sha + "`\n" +
+                  "**Người thực hiện:** " + $actor + "\n" +
+                  "**Logs:** [Xem chi tiết lỗi](" + $run_url + ")" +
+                  (if $pr_url != "" then "\n**Pull Request:** [Mở PR](" + $pr_url + ")" else "" end)
+                )
+              }]
+            }')
+
+          curl --fail-with-body -sS -X POST \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "$DISCORD_WEBHOOK_URL"
